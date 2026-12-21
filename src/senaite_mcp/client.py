@@ -12,6 +12,7 @@ whole laboratory takes a while.
 """
 
 import re
+from urllib.parse import unquote
 
 import httpx
 
@@ -20,8 +21,23 @@ API_MOUNT = "@@API/senaite/v1"
 # A content UID, or "0" for the portal itself
 UID_RE = re.compile(r"^(0|[0-9a-f]{32})$")
 
-# Statuses a site answers with when it sends the caller to a login form
+# One segment of a route: the name of a content type, a resource or a
+# key. It starts with a letter, a digit or an underscore, so that it is
+# never `.` or `..`, and holds nothing that ends the path of a URL.
+NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
+
+# Routes that answer a GET, but log the caller in or out instead of
+# reading something
+SESSION_ROUTES = ("auth", "login", "logout")
+
+# Path segments that address the current or the parent folder
+DOT_SEGMENTS = (".", "..")
+
+# Statuses a site answers with when it sends the caller somewhere else
 REDIRECTS = (301, 302, 303, 307, 308)
+
+# What the address of a login form contains
+LOGIN_FORMS = ("login", "require_login")
 
 
 class SenaiteError(RuntimeError):
@@ -48,6 +64,75 @@ def require_uid(uid):
             "Not a uid: {!r}. A uid is 32 hex characters, as the "
             "`uid` key of a search result has it".format(uid))
     return uid
+
+
+def require_name(name):
+    """Return `name` if it is one segment of a route, else raise.
+
+    A slash, a dot segment or a question mark in it would be joined
+    into the URL and send the request to another route, or to a page
+    outside the JSON API.
+
+    :param name: the value an agent passed as content type or resource
+    :returns: the name, unchanged
+    :raises ValueError: when `name` is not a plain name
+    """
+    if not isinstance(name, str) or not NAME_RE.match(name):
+        raise ValueError(
+            "Not a name: {!r}. A content type or resource is a plain "
+            "name like `Client` or `users`".format(name))
+    return name
+
+
+def require_resource(resource):
+    """Return `resource` if it is a route the JSON API reads from.
+
+    A resource is a name, e.g. `Client`, or a name and a key below it,
+    e.g. `users/current` or `registry/<key>`.
+
+    :param resource: the value an agent passed as resource
+    :returns: the resource, unchanged
+    :raises ValueError: when `resource` is no such route
+    """
+    if not isinstance(resource, str):
+        raise ValueError("Not a resource: {!r}".format(resource))
+    names = [require_name(name) for name in resource.split("/")]
+    if len(names) > 2:
+        raise ValueError(
+            "Not a resource: {!r}. A resource is a name, or a name "
+            "and a key below it".format(resource))
+    if any(name.lower() in SESSION_ROUTES for name in names):
+        raise ValueError(
+            "Not a resource to read: {!r}".format(resource))
+    return resource
+
+
+def is_dot_segment(segment):
+    """Check if a path segment addresses the current or parent folder.
+
+    :param segment: one segment of a URL path, as sent
+    :returns: True for `.` and `..`, also when percent-encoded
+    """
+    return unquote(segment) in DOT_SEGMENTS
+
+
+def is_below(url, mount):
+    """Check if `url` addresses a route below `mount` and nothing else.
+
+    :param url: the :class:`httpx.URL` a request is about to be sent to
+    :param mount: the :class:`httpx.URL` of the JSON API
+    :returns: True if `url` is on the same site, its path is the one of
+        the mount or below it, and it brings no query of its own
+    """
+    if (url.scheme, url.host, url.port) != (
+            mount.scheme, mount.host, mount.port):
+        return False
+    if url.query or url.fragment:
+        return False
+    segments = url.raw_path.decode("ascii").split("/")
+    if any(is_dot_segment(segment) for segment in segments):
+        return False
+    return url.path == mount.path or url.path.startswith(mount.path + "/")
 
 
 class SenaiteClient:
@@ -86,7 +171,7 @@ class SenaiteClient:
         :returns: the parsed response envelope
         :raises SenaiteError: on a non-2xx status or `success: false`
         """
-        url = "{}/{}".format(self.api_url, path.lstrip("/"))
+        url = self.route_url(path)
         timeout = timeout or self.settings.timeout
         try:
             resp = await self._client.request(
@@ -99,6 +184,23 @@ class SenaiteClient:
             raise SenaiteError("Cannot reach {}: {}".format(
                 self.settings.base_url, exc))
         return self._unwrap(resp)
+
+    def route_url(self, path):
+        """Return the URL of the route `path` below the v1 mount.
+
+        Every request passes here, so that no tool can reach a page
+        outside the JSON API, whatever it was given as argument.
+
+        :param path: route below the v1 mount
+        :returns: the :class:`httpx.URL` to request
+        :raises ValueError: when the URL leaves the JSON API
+        """
+        mount = httpx.URL(self.api_url)
+        url = httpx.URL("{}/{}".format(self.api_url, path.lstrip("/")))
+        if not is_below(url, mount):
+            raise ValueError(
+                "Not a route of the JSON API: {!r}".format(path))
+        return url
 
     def _unwrap(self, resp):
         """Return the JSON envelope of `resp`, or raise what went wrong.
@@ -131,6 +233,10 @@ class SenaiteClient:
         answers with an error page, and a login the site refused, which
         answers with a redirect to its login form. Saying "Non-JSON
         response (404)" leaves the caller to work out which.
+
+        A redirect to another page says nothing about the login. The
+        site may have acted on the request before it answered, so the
+        message names where it sent the caller and claims no cause.
         """
         status = resp.status_code
         if status == 404 and "/compose" in resp.url.path:
@@ -138,11 +244,25 @@ class SenaiteClient:
                     "not there. Install senaite.composer on {}"
                     .format(self.settings.base_url))
         if status in REDIRECTS:
-            return ("Redirected ({}) instead of answered: the username "
-                    "or password is wrong, or {} is not a SENAITE site"
-                    .format(status, self.settings.base_url))
+            return self._redirected(resp)
         return "Non-JSON response ({} {})".format(
             status, resp.reason_phrase)
+
+    def _redirected(self, resp):
+        """Explain a redirect, by where the site sent the caller."""
+        status = resp.status_code
+        location = resp.headers.get("Location", "")
+        if not location:
+            return ("Redirected ({}) instead of answered, to no "
+                    "address".format(status))
+        if any(form in location for form in LOGIN_FORMS):
+            return ("Redirected ({}) instead of answered, to the login "
+                    "form {}: the username or password is wrong, or {} "
+                    "is not a SENAITE site".format(
+                        status, location, self.settings.base_url))
+        return ("Redirected ({}) instead of answered, to {}. The site "
+                "may have acted on the request before it redirected"
+                .format(status, location))
 
     # -- high level -------------------------------------------------------
 
@@ -172,11 +292,12 @@ class SenaiteClient:
         :param params: optional query-string mapping, e.g. the batch
         """
         if uid and resource:
-            path = "{}/{}".format(resource, require_uid(uid))
+            path = "{}/{}".format(
+                require_name(resource), require_uid(uid))
         elif uid:
             path = require_uid(uid)
         elif resource:
-            path = resource
+            path = require_resource(resource)
         else:
             raise ValueError("Provide 'uid' and/or 'resource'")
         return await self.request("GET", path, params=params)
@@ -186,7 +307,8 @@ class SenaiteClient:
         payload = dict(fields or {})
         payload["parent_path"] = parent_path
         return await self.request(
-            "POST", "{}/create".format(portal_type), payload=payload)
+            "POST", "{}/create".format(require_name(portal_type)),
+            payload=payload)
 
     async def update(self, uid, fields):
         """Update the object addressed by `uid` with `fields`."""

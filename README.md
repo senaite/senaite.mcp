@@ -136,8 +136,15 @@ transition, which `activate` reverses. A sample has no `deactivate`;
 it is retired with `cancel` or `invalidate`.
 
 The tools carry MCP annotations: `version`, `search`, `get` and
-`compose_reference` are marked read-only, so a host can let them run
-without asking.
+`compose_reference` are marked read-only. The marking is a hint for
+the host, not a protection: what a call can do is bound by the roles
+of the SENAITE user the server logs in with. Give that user no more
+than the agent needs, before a host is set to run tools without
+asking.
+
+Content types and resources are plain names, like `Client` or
+`users/current`. A value that would lead out of the JSON API is
+refused before anything is sent.
 
 ## Building a laboratory
 
@@ -240,8 +247,10 @@ else.
 **"does not accept the login" at startup.** The username or password
 is wrong. The site would have answered every call with empty results.
 
-**"Redirected instead of answered".** The site sent the request to its
-login form: wrong credentials, or `SENAITE_URL` is not a site.
+**"Redirected instead of answered".** The message names where the site
+sent the request. To its login form: wrong credentials, or
+`SENAITE_URL` is not a site. To another page: the request did not
+reach the JSON API, and the site may have acted on it.
 
 **"500 Internal Server Error: Unable to get the portal object".**
 `SENAITE_URL` points at the server root rather than at a site.
