@@ -10,6 +10,8 @@ import pytest
 
 from senaite_mcp.client import SenaiteClient
 from senaite_mcp.client import SenaiteError
+from senaite_mcp.client import require_name
+from senaite_mcp.client import require_resource
 from senaite_mcp.client import require_uid
 from senaite_mcp.config import Settings
 
@@ -77,6 +79,20 @@ async def test_redirect_to_login_form():
     assert "username or password is wrong" in str(error)
 
 
+async def test_redirect_to_another_page_claims_no_wrong_login():
+    error = await call(answer(
+        302, headers={"Location": URL + "/@@overview-controlpanel"}))
+    assert "username or password" not in str(error)
+    assert URL + "/@@overview-controlpanel" in str(error)
+    assert "may have acted on the request" in str(error)
+
+
+async def test_redirect_without_location():
+    error = await call(answer(302))
+    assert str(error) == (
+        "Redirected (302) instead of answered, to no address")
+
+
 async def test_json_that_is_not_an_object():
     error = await call(answer(200, json=["a", "b"]))
     assert "not a JSON object" in str(error)
@@ -102,6 +118,74 @@ def test_require_uid_accepts(uid):
 def test_require_uid_refuses(uid):
     with pytest.raises(ValueError):
         require_uid(uid)
+
+
+NOT_A_NAME = [
+    "", None, "..", ".", "../x", "a/b", "a?b=c", "a#b", "@@view", "a b",
+    "%2e%2e", "a\\b", "a:b", ".hidden", "-x"]
+
+
+@pytest.mark.parametrize("name", [
+    "Client", "AnalysisRequest", "users", "senaite_catalog_sample",
+    "senaite.patient.show_icon_temp_mrn", "0"])
+def test_require_name_accepts(name):
+    assert require_name(name) == name
+
+
+@pytest.mark.parametrize("name", NOT_A_NAME)
+def test_require_name_refuses(name):
+    with pytest.raises(ValueError):
+        require_name(name)
+
+
+@pytest.mark.parametrize("resource", [
+    "Client", "users", "users/current", "registry/senaite.timezone",
+    "catalogs/senaite_catalog_sample"])
+def test_require_resource_accepts(resource):
+    assert require_resource(resource) == resource
+
+
+@pytest.mark.parametrize("resource", [
+    name for name in NOT_A_NAME if name != "a/b"] + [
+    "../../../@@overview-controlpanel", "a/b/c", "users/", "/users",
+    "users//current", "users/..", "Client/../../x",
+    "@@overview-controlpanel?form.buttons.save=Save",
+    "logout", "users/logout", "login", "users/Login", "auth"])
+def test_require_resource_refuses(resource):
+    with pytest.raises(ValueError):
+        require_resource(resource)
+
+
+@pytest.mark.parametrize("path", [
+    "../../../@@overview-controlpanel", "..", "x/../../y", "%2e%2e/x",
+    "x/%2E%2E/%2e%2e/y", "search?x=1", "search#x"])
+async def test_request_refuses_a_path_outside_the_api(path):
+    sent = []
+    client = make_client(lambda request: sent.append(request))
+    with pytest.raises(ValueError):
+        await client.request("GET", path)
+    await client.close()
+    assert sent == []
+
+
+@pytest.mark.parametrize("uid", ["", "a" * 32])
+async def test_get_sends_nothing_for_a_path_as_resource(uid):
+    sent = []
+    client = make_client(lambda request: sent.append(request))
+    with pytest.raises(ValueError):
+        await client.get(
+            uid=uid, resource="../../../@@overview-controlpanel?a=1&b=")
+    await client.close()
+    assert sent == []
+
+
+async def test_create_sends_nothing_for_a_path_as_portal_type():
+    sent = []
+    client = make_client(lambda request: sent.append(request))
+    with pytest.raises(ValueError):
+        await client.create("../../../folder", "/senaite/clients", {})
+    await client.close()
+    assert sent == []
 
 
 @pytest.mark.parametrize("method", ["update", "delete", "do_transition"])

@@ -87,6 +87,11 @@ async def test_get_resource_listing(client, recorder):
     assert recorder.last.url.path == API + "/Client"
 
 
+async def test_get_resource_with_key(client, recorder):
+    await client.get(resource="users/current")
+    assert recorder.last.url.path == API + "/users/current"
+
+
 async def test_get_requires_argument(client):
     with pytest.raises(ValueError):
         await client.get()

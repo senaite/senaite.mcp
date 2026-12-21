@@ -13,3 +13,7 @@ Initial release.
   a server behind a reverse proxy
 - Login check at startup and `--check`
 - Error messages that carry the HTTP status and the likely cause
+- Content types and resources are checked to be plain names, and
+  every request to stay below the JSON API of the site
+- A redirect names its target and is only reported as a refused login
+  when it leads to the login form
